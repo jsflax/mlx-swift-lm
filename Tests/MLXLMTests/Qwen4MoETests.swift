@@ -949,24 +949,244 @@ final class Qwen4MoETests: XCTestCase {
         let plain = try quantizedModel()
         let fused = try quantizedModel()
         try fused.prepare()
-        // GDN and attention input projections, shared expert in every layer.
-        XCTAssertEqual(fused.model.fusedProjectionCount, 3 + 1 + 4)
+        // GDN, attention and PLE input projections, shared expert in every layer.
+        XCTAssertEqual(fused.model.fusedProjectionCount, 3 + 1 + 2 + 4)
         let expected = try prefillThenDecode(plain, prefill: 4)
         assertBitIdentical(try prefillThenDecode(fused, prefill: 4), expected, "fused")
 
         // Updating a fused weight turns its fusion off; preparing again restores it.
-        let scales = "model.layers.0.linear_attn.in_proj_z.scales"
-        let parameters = Dictionary(uniqueKeysWithValues: plain.parameters().flattened())
-        let update = ModuleParameters.unflattened([scales: parameters[scales]! * 2])
-        try plain.update(parameters: update, verify: [])
-        try fused.update(parameters: update, verify: [])
-        XCTAssertEqual(fused.model.fusedProjectionCount, 7)
-        let updated = try prefillThenDecode(plain, prefill: 4)
-        XCTAssertFalse(arrayEqual(updated[1], expected[1]).item(Bool.self))
-        assertBitIdentical(try prefillThenDecode(fused, prefill: 4), updated, "updated")
-        try fused.prepare()
-        XCTAssertEqual(fused.model.fusedProjectionCount, 8)
-        assertBitIdentical(try prefillThenDecode(fused, prefill: 4), updated, "prepared again")
+        for scales in [
+            "model.layers.0.linear_attn.in_proj_z.scales",
+            "model.layers.0.ple.key_proj.scales",
+        ] {
+            let parameters = Dictionary(uniqueKeysWithValues: plain.parameters().flattened())
+            let update = ModuleParameters.unflattened([scales: parameters[scales]! * 2])
+            try plain.update(parameters: update, verify: [])
+            try fused.update(parameters: update, verify: [])
+            XCTAssertEqual(fused.model.fusedProjectionCount, 9, scales)
+            let updated = try prefillThenDecode(plain, prefill: 4)
+            XCTAssertFalse(arrayEqual(updated[1], expected[1]).item(Bool.self), scales)
+            assertBitIdentical(
+                try prefillThenDecode(fused, prefill: 4), updated, "updated \(scales)")
+            try fused.prepare()
+            XCTAssertEqual(fused.model.fusedProjectionCount, 10, scales)
+            assertBitIdentical(
+                try prefillThenDecode(fused, prefill: 4), updated, "prepared \(scales)")
+        }
+    }
+
+    /// The PLE n-gram lookup kernel against the unfused hash, EOS clamping and quantized
+    /// embeddings, bit for bit across decode steps and EOS resets.
+    func testPLELookupKernelMatchesTheOperations() throws {
+        guard Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("The PLE lookup kernel needs a Metal GPU")
+        }
+        let eos = 7
+        let sequence: [Int32] = [19, 42, 7, 55, 61, 7, 7, 88, 0, 103]
+        for dtype in [DType.bfloat16, .float16] {
+            for (headsPerNgram, headDim, groupSize) in [(2, 32, 32), (8, 128, 64)] {
+                let ngramSize = 3
+                let ngramHeads = (ngramSize - 1) * headsPerNgram
+                let sizes = (0 ..< ngramHeads).map { 251 + $0 * 12 }
+                MLXRandom.seed(UInt64(headDim + groupSize))
+                let tables: [Embedding] = sizes.map { rows in
+                    let e = Embedding(embeddingCount: rows, dimensions: headDim)
+                    e.update(parameters: e.mapParameters { $0.asType(dtype) })
+                    return QuantizedEmbedding(e, groupSize: groupSize, bits: 4)
+                }
+                let mults = MLXArray([Int64(1_000_003), 2_000_033, 3_000_017])
+                let sizesArray = MLXArray(sizes.map(Int64.init))
+
+                for idDType in [DType.int32, .int64] {
+                    var fusedXor: MLXArray?
+                    var refXor: MLXArray?
+                    for (step, rawToken) in sequence.enumerated() {
+                        let ids = MLXArray([rawToken]).reshaped(1, 1).asType(idDType)
+                        XCTAssertTrue(
+                            qwen4ExpSupportsPLELookup(
+                                ids: ids, previousXor: fusedXor, tables: tables,
+                                headVocabSizes: sizes, ngramSize: ngramSize,
+                                headsPerNgram: headsPerNgram))
+                        let fused = qwen4ExpPLELookup(
+                            ids: ids, previousXor: fusedXor, multipliers: mults,
+                            sizes: sizesArray, tables: tables, ngramSize: ngramSize,
+                            headsPerNgram: headsPerNgram, eosTokenId: eos)
+                        fusedXor = fused.newXor
+
+                        let ids32 = ids.asType(.int32)
+                        let prev =
+                            refXor.map { $0 ^ eos }
+                            ?? MLXArray.full(
+                                [1, ngramSize - 1], values: MLXArray(eos), dtype: .int32)
+                        let history = concatenated([prev, ids32], axis: 1)
+                        let nextXor = contiguous(history[0..., 1...]) ^ eos
+                        refXor = nextXor
+
+                        let h64 = history.asType(.int64)
+                        let t0 = h64[0..., 2 ..< 3]
+                        let t1 = h64[0..., 1 ..< 2]
+                        let t2 = MLX.where(t1 .== eos, MLXArray(Int64(eos)), h64[0..., 0 ..< 1])
+                        let m1 = (t0 * mults[0]) ^ (t1 * mults[1])
+                        let m2 = m1 ^ (t2 * mults[2])
+                        let hashed = concatenated(
+                            [
+                                m1[.ellipsis, .newAxis] % sizesArray[0 ..< headsPerNgram],
+                                m2[.ellipsis, .newAxis] % sizesArray[headsPerNgram...],
+                            ],
+                            axis: -1)
+                        let expected = concatenated(
+                            tables.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
+                            axis: -1)
+
+                        let label = "\(dtype) heads \(ngramHeads) \(idDType) step \(step)"
+                        XCTAssertTrue(arrayEqual(fused.newXor, nextXor).item(Bool.self), label)
+                        XCTAssertTrue(arrayEqual(fused.embedding, expected).item(Bool.self), label)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The PLE gate-and-conv decode kernel against the norms, T-precision dot product,
+    /// signed-sqrt gate, dilated conv1d and residuals it replaces, bit for bit across steps.
+    func testPLEGateConvKernelMatchesTheOperations() throws {
+        guard Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("The PLE gate-conv kernel needs a Metal GPU")
+        }
+        let (streams, kernelSize, dilation) = (4, 4, 3)
+        let stateLength = (kernelSize - 1) * dilation
+        for dtype in [DType.bfloat16, .float16] {
+            for dimensions in [64, 256, 1024, 2048, 4096] {
+                let width = streams * dimensions
+                MLXRandom.seed(UInt64(dimensions))
+                func random(_ shape: [Int], _ s: Float = 1) -> MLXArray {
+                    (MLXRandom.normal(shape) * s).asType(dtype)
+                }
+                let convWeight = random([width, kernelSize, 1], 0.4)
+                let nkWeight = random([width], 0.2) + 1
+                let nqWeight = random([width], 0.2) + 1
+                let ncWeight = random([width], 0.2) + 1
+
+                for scale: Float in [0.0002, 0.5, 4] {
+                    var fusedState: MLXArray?
+                    var refState: MLXArray?
+                    for step in 0 ..< (stateLength + 3) {
+                        let hidden = random([1, 1, width], scale)
+                        let key =
+                            step == 1
+                            ? MLXArray.zeros([1, 1, width], dtype: dtype)
+                            : random([1, 1, width], scale)
+                        let value = random([1, 1, dimensions], scale)
+                        XCTAssertTrue(
+                            qwen4ExpSupportsPLEGateConvDecode(
+                                hidden: hidden, key: key, value: value, convState: fusedState,
+                                convWeight: convWeight,
+                                normWeights: [nkWeight, nqWeight, ncWeight], streams: streams,
+                                dimensions: dimensions, dilation: dilation))
+                        let fused = qwen4ExpPLEGateConvDecode(
+                            hidden: hidden, key: key, value: value, convState: fusedState,
+                            convWeight: convWeight, normKeyWeight: nkWeight,
+                            normQueryWeight: nqWeight, normConvWeight: ncWeight,
+                            streams: streams, dimensions: dimensions, dilation: dilation,
+                            normEps: 1e-6)
+                        fusedState = fused.convState
+
+                        func groupNorm(_ x: MLXArray, _ w: MLXArray) -> MLXArray {
+                            let g = x.reshaped(1, 1, streams, dimensions)
+                            return
+                                (MLXFast.rmsNorm(g, weight: .mlxNone, eps: 1e-6)
+                                .reshaped(1, 1, width) * w)
+                        }
+                        let nk = groupNorm(key, nkWeight).reshaped(1, 1, streams, dimensions)
+                        let nq = groupNorm(hidden, nqWeight).reshaped(1, 1, streams, dimensions)
+                        var gate =
+                            (nk * nq).sum(axis: -1, keepDims: true) / Float(dimensions).squareRoot()
+                        gate = sqrt(maximum(abs(gate), Float(1e-6))) * sign(gate)
+                        let gated = (sigmoid(gate) * value[.ellipsis, .newAxis, 0...])
+                            .reshaped(1, 1, width)
+                        let nc = groupNorm(gated, ncWeight)
+                        let prev =
+                            refState ?? MLXArray.zeros([1, stateLength, width], dtype: dtype)
+                        let full = concatenated([prev, nc], axis: 1)
+                        let nextState = contiguous(full[0..., 1...])
+                        refState = nextState
+                        let convOut = silu(
+                            conv1d(full, convWeight, dilation: dilation, groups: width))
+                        let expected = hidden + (gated + convOut)
+
+                        let label = "\(dtype) d=\(dimensions) scale=\(scale) step=\(step)"
+                        XCTAssertTrue(
+                            arrayEqual(fused.convState, nextState).item(Bool.self), label)
+                        XCTAssertTrue(arrayEqual(fused.out, expected).item(Bool.self), label)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Prepared bfloat16 and float16 models decode bit-for-bit with plain models across
+    /// multiple PLE decode steps, EOS resets and MTP checkpoint rewinds.
+    func testPreparedModelsKeepPLEStatesAcrossEOS() throws {
+        let sequence: [Int32] = [12, 25, 1, 33, 41, 1, 1, 52, 63, 74, 85, 96]
+        for dtype in [DType.bfloat16, .float16] {
+            func makeModel() throws -> Qwen4MoE {
+                let model = try quantizedModel()
+                model.update(
+                    parameters: model.mapParameters {
+                        $0.dtype == .float32 ? $0.asType(dtype) : $0
+                    })
+                eval(model)
+                return model
+            }
+            let plain = try makeModel()
+            let prepared = try makeModel()
+            try prepared.prepare()
+            let plainCache = try plain.newCache(parameters: nil)
+            let preparedCache = try prepared.newCache(parameters: nil)
+
+            let prompt = MLXArray(sequence[..<3]).reshaped(1, 3)
+            XCTAssertTrue(
+                arrayEqual(prepared(prompt, cache: preparedCache), plain(prompt, cache: plainCache))
+                    .item(Bool.self), "\(dtype) prefill")
+
+            for (step, token) in sequence[3...].enumerated() {
+                let input = MLXArray([token]).reshaped(1, 1)
+                let a = prepared(input, cache: preparedCache)
+                // `lengths = [1]` keeps every token valid while bypassing all single-token
+                // decode traces and PLE Metal kernels, testing the fused path against eager.
+                for c in plainCache { c.prepare(lengths: MLXArray([Int32(1)])) }
+                let b = plain(input, cache: plainCache)
+                for c in plainCache { c.finalize() }
+                XCTAssertTrue(arrayEqual(a, b).item(Bool.self), "\(dtype) step \(step)")
+                for layer in [0, 1] {
+                    let ca = try XCTUnwrap(preparedCache[layer] as? ArraysCache)
+                    let cb = try XCTUnwrap(plainCache[layer] as? ArraysCache)
+                    for slot in [2, 3] {
+                        XCTAssertTrue(
+                            arrayEqual(try XCTUnwrap(ca[slot]), try XCTUnwrap(cb[slot]))
+                                .item(Bool.self),
+                            "\(dtype) step \(step) layer \(layer) slot \(slot)"
+                        )
+                    }
+                }
+            }
+
+            // MTP verify checkpoint + rewind followed by single-token PLE decode.
+            let rewoundCache = preparedCache.map { $0.copy() }
+            var state = LMOutput.State()
+            state[mtpEmitFlagKey] = true
+            state[mtpCacheCheckpointIndexKey] = 1
+            let verify = MLXArray([Int32(45), Int32(89)]).reshaped(1, 2)
+            eval(prepared(LMInput.Text(tokens: verify), cache: rewoundCache, state: state).logits)
+            XCTAssertEqual(rewindSpeculativePromptCache(rewoundCache, numTokens: 1), 1)
+            eval(prepared(verify[0..., ..<1], cache: preparedCache))
+            let followUp = MLXArray([Int32(77)]).reshaped(1, 1)
+            XCTAssertTrue(
+                arrayEqual(
+                    prepared(followUp, cache: rewoundCache),
+                    prepared(followUp, cache: preparedCache)
+                ).item(Bool.self), "\(dtype) mtp rewind + decode")
+        }
     }
 
     /// The fused sparse attention kernel against softmax attention over the same rows.

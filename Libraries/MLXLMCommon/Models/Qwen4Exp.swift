@@ -1508,6 +1508,19 @@ private final class Qwen4ExpNGramEmbedding: Module {
     func callAsFunction(
         _ ids: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
     ) -> MLXArray {
+        if !training, checkpoint == nil, cache?.currentLengths == nil,
+            qwen4ExpSupportsPLELookup(
+                ids: ids, previousXor: cache?[3], tables: ngramEmbedding,
+                headVocabSizes: headVocabSizes, ngramSize: ngramSize,
+                headsPerNgram: headsPerNgram)
+        {
+            let (embedding, newXor) = qwen4ExpPLELookup(
+                ids: ids, previousXor: cache?[3], multipliers: _mults, sizes: _sizes,
+                tables: ngramEmbedding, ngramSize: ngramSize, headsPerNgram: headsPerNgram,
+                eosTokenId: eosTokenId)
+            cache?[3] = newXor
+            return embedding
+        }
         let n = ngramSize
         // Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and the
         // zeros that batching puts in a new row read as EOS (no tokens yet).
@@ -1588,6 +1601,31 @@ private final class Qwen4ExpPLELayer: Module {
         super.init()
     }
 
+    private var projections: [Linear] { [keyProj, valueProj] }
+    private let inputProjection = Qwen4ExpFusedProjection()
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        // The fused projection holds a copy of the weights.
+        defer { inputProjection.invalidate() }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    var isFused: Bool { inputProjection.isReady(projections) }
+
+    func prepareFusedProjection() throws {
+        try inputProjection.prepare(projections) { views in
+            try update(
+                modules: ModuleChildren(values: [
+                    "key_proj": .value(views[0]), "value_proj": .value(views[1]),
+                ]), verify: [])
+        }
+    }
+
     private func shortConv(
         _ x: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint?
     ) -> MLXArray {
@@ -1603,20 +1641,17 @@ private final class Qwen4ExpPLELayer: Module {
         return silu(conv1d(full))
     }
 
-    func callAsFunction(
-        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
-        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
-    ) -> MLXArray {
-        var ids = ids
-        if let mask {
-            // Padding reads as EOS, like the start of a prompt.
-            ids = MLX.where(mask, ids, MLXArray(pleEmbedding.eosTokenId, dtype: ids.dtype))
-        }
-        let embedding = pleEmbedding(ids, cache: cache, checkpoint: checkpoint)
+    private func project(_ embedding: MLXArray) -> (key: MLXArray, value: MLXArray) {
+        let projected = inputProjection(embedding, projections)
+        return (projected?[0] ?? keyProj(embedding), projected?[1] ?? valueProj(embedding))
+    }
 
+    private func forward(
+        _ hidden: MLXArray, rawKey: MLXArray, value: MLXArray, cache: ArraysCache?,
+        mask: MLXArray?, checkpoint: Qwen4ExpRecurrentCheckpoint?
+    ) -> MLXArray {
         let prefix = Array(hidden.shape.dropLast())
-        let key = normKey(keyProj(embedding)).reshaped(prefix + [hc, d])
-        let value = valueProj(embedding)
+        let key = normKey(rawKey).reshaped(prefix + [hc, d])
         let query = normQuery(hidden).reshaped(prefix + [hc, d])
 
         var gate = (key * query).sum(axis: -1, keepDims: true) / Float(d).squareRoot()
@@ -1627,6 +1662,53 @@ private final class Qwen4ExpPLELayer: Module {
         }
 
         return gated + shortConv(normConv(gated), cache: cache, checkpoint: checkpoint)
+    }
+
+    func callAsFunction(
+        _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
+        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+    ) -> MLXArray {
+        var ids = ids
+        if let mask {
+            // Padding reads as EOS, like the start of a prompt.
+            ids = MLX.where(mask, ids, MLXArray(pleEmbedding.eosTokenId, dtype: ids.dtype))
+        }
+        let (rawKey, value) = project(pleEmbedding(ids, cache: cache, checkpoint: checkpoint))
+        return forward(
+            hidden, rawKey: rawKey, value: value, cache: cache, mask: mask, checkpoint: checkpoint)
+    }
+
+    /// `hidden + self(hidden, ids: ids, cache: cache, mask: mask, checkpoint: checkpoint)`,
+    /// in one epilogue kernel when decoding one token.
+    func adding(
+        to hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
+        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
+    ) -> MLXArray {
+        guard hidden.dim(0) == 1, hidden.dim(1) == 1, mask == nil, checkpoint == nil,
+            cache?.currentLengths == nil, !training
+        else {
+            return hidden
+                + self(hidden, ids: ids, cache: cache, mask: mask, checkpoint: checkpoint)
+        }
+        let (rawKey, value) = project(pleEmbedding(ids, cache: cache))
+        if qwen4ExpSupportsPLEGateConvDecode(
+            hidden: hidden, key: rawKey, value: value, convState: cache?[2],
+            convWeight: conv1d.weight,
+            normWeights: [normKey.weight, normQuery.weight, normConv.weight],
+            streams: hc, dimensions: d, dilation: pleEmbedding.ngramSize)
+        {
+            let (out, newConvState) = qwen4ExpPLEGateConvDecode(
+                hidden: hidden, key: rawKey, value: value, convState: cache?[2],
+                convWeight: conv1d.weight, normKeyWeight: normKey.weight,
+                normQueryWeight: normQuery.weight, normConvWeight: normConv.weight,
+                streams: hc, dimensions: d, dilation: pleEmbedding.ngramSize,
+                normEps: normKey.eps)
+            cache?[2] = newConvState
+            return out
+        }
+        return hidden
+            + forward(
+                hidden, rawKey: rawKey, value: value, cache: cache, mask: nil, checkpoint: nil)
     }
 }
 
@@ -1672,13 +1754,20 @@ private final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         // Decoding one token runs the layer as compiled traces, which merge the elementwise
         // steps. The attention and its caches stay outside: the caches grow every token.
-        if h.dim(0) == 1, h.dim(1) <= qwen4ExpKernelRows, convMask == nil, ple == nil {
-            if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil,
-                let out = decodeLinearLayer(h, cache: cache, checkpointAfter: checkpointAfter)
-            {
-                return out
+        if h.dim(0) == 1, h.dim(1) <= qwen4ExpKernelRows, convMask == nil {
+            if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil {
+                if let ple {
+                    if h.dim(1) == 1, checkpointAfter == nil {
+                        let input = ple.adding(to: h, ids: ids, cache: cache, mask: nil)
+                        return decodeLinearLayer(input, cache: cache, checkpointAfter: nil)!
+                    }
+                } else if let out = decodeLinearLayer(
+                    h, cache: cache, checkpointAfter: checkpointAfter)
+                {
+                    return out
+                }
             }
-            if !isLinear, let cache = cache as? CacheList {
+            if !isLinear, let cache = cache as? CacheList, ple == nil {
                 return decodeAttentionLayer(h, mask: mask, cache: cache, rotary: rotary)
             }
         }
@@ -1701,7 +1790,8 @@ private final class Qwen4ExpDecoderLayer: Module {
                     nil
                 }
             if let ple {
-                h = h + ple(h, ids: ids, cache: cache, mask: convMask, checkpoint: checkpoint)
+                h = ple.adding(
+                    to: h, ids: ids, cache: cache, mask: convMask, checkpoint: checkpoint)
             }
             let (x, inject) = attnHyperConnection(h)
             h = attnHyperConnection.injectResidual(
@@ -1863,7 +1953,10 @@ package final class Qwen4ExpModelInner: Module {
     package var fusedProjectionCount: Int {
         layers.reduce(0) { count, layer in
             count
-                + [layer.linearAttn?.isFused, layer.selfAttn?.isFused, layer.mlp.isFused]
+                + [
+                    layer.linearAttn?.isFused, layer.selfAttn?.isFused, layer.ple?.isFused,
+                    layer.mlp.isFused,
+                ]
                 .count { $0 == true }
         }
     }
@@ -1873,6 +1966,7 @@ package final class Qwen4ExpModelInner: Module {
         for layer in layers {
             try layer.linearAttn?.prepareFusedProjection()
             try layer.selfAttn?.prepareFusedProjection()
+            try layer.ple?.prepareFusedProjection()
             try layer.mlp.prepareFusedProjection()
         }
     }
