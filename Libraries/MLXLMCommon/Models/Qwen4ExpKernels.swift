@@ -16,6 +16,8 @@ private final class Qwen4ExpKernels: Sendable {
     let gatedDeltaNet: MLXFast.MLXFastKernel
     let moeCombine: MLXFast.MLXFastKernel
     let moeCombineInject: MLXFast.MLXFastKernel
+    let qsaIndexerScores: MLXFast.MLXFastKernel
+    let qsaIndexerSelect: MLXFast.MLXFastKernel
 
     private init() {
         hyperConnectionDown = MLXFast.metalKernel(
@@ -46,6 +48,14 @@ private final class Qwen4ExpKernels: Sendable {
             name: "qwen4_exp_moe_combine_inject", inputNames: combine + ["hyper", "inject"],
             outputNames: ["out"], source: moeCombineSource + moeCombineInjectStore,
             header: mlxOperationsHeader)
+        qsaIndexerScores = MLXFast.metalKernel(
+            name: "qwen4_exp_qsa_indexer_scores",
+            inputNames: ["queries", "pooled", "counts", "denom"], outputNames: ["out"],
+            source: qsaIndexerScoresSource,
+            header: "#include <metal_simdgroup_matrix>\n" + mlxOperationsHeader)
+        qsaIndexerSelect = MLXFast.metalKernel(
+            name: "qwen4_exp_qsa_indexer_select", inputNames: ["top", "params"],
+            outputNames: ["tokens", "valid"], source: qsaIndexerSelectSource)
     }
 }
 
@@ -676,4 +686,191 @@ func qwen4ExpMoECombine(
         outputShapes: [[tokens, streams * hidden]],
         outputDTypes: [shared.dtype]
     )[0].reshaped(residual?.hyper.shape ?? shared.shape)
+}
+
+// MARK: - QSA decode
+
+/// Four simdgroups per threadgroup, 8 pooled key blocks per simdgroup, one query row per
+/// `grid.y`: mlx's `8x8` float32 matrix loop over `D`, relu, head sum, `/ sqrt(D)` and
+/// past-block mask, reading `pooled` in `T`.
+private let qsaIndexerScoresSource = """
+        constexpr int STRIDE = D + 8;
+        threadgroup T tile[4 * 8 * STRIDE];
+
+        const ushort lane = thread_index_in_simdgroup;
+        const ushort sg = simdgroup_index_in_threadgroup;
+        const int b0 = int(threadgroup_position_in_grid.x) * 32 + int(sg) * 8;
+        const int qi = int(threadgroup_position_in_grid.y);
+        const int N = counts[0];
+        const int offset = counts[1];
+        const int r = counts[2];
+        const int S = counts[3];
+        if (b0 >= N) return;
+
+        const int pos = offset + qi + 1;
+        const int complete = (pos > 0 ? pos : 0) / r;
+
+        const short qid = lane >> 2;
+        const short fm = (qid & 4) + ((lane >> 1) & 3);
+        const short fn = ((qid & 2) << 1) + ((lane & 1) << 1);
+
+        float2 qa[D / 8];
+        if (fm < H) {
+            auto qrow = queries + (int(fm) * S + qi) * D + fn;
+            #pragma clang loop unroll(full)
+            for (short s = 0; s < D / 8; s++) {
+                qa[s] = float2(
+                    static_cast<float>(qrow[s * 8]),
+                    static_cast<float>(qrow[s * 8 + 1]));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (short s = 0; s < D / 8; s++) {
+                qa[s] = float2(0.0f);
+            }
+        }
+
+        threadgroup T* bt = tile + int(sg) * 8 * STRIDE;
+        for (int idx = int(lane) * 4; idx < 8 * D; idx += 128) {
+            int b = idx / D;
+            int d = idx % D;
+            if (b0 + b < N) {
+                auto src = pooled + size_t(b0 + b) * D + d;
+                bt[b * STRIDE + d + 0] = src[0];
+                bt[b * STRIDE + d + 1] = src[1];
+                bt[b * STRIDE + d + 2] = src[2];
+                bt[b * STRIDE + d + 3] = src[3];
+            } else {
+                bt[b * STRIDE + d + 0] = T(0);
+                bt[b * STRIDE + d + 1] = T(0);
+                bt[b * STRIDE + d + 2] = T(0);
+                bt[b * STRIDE + d + 3] = T(0);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> mc(0);
+        #pragma clang loop unroll(full)
+        for (short s = 0; s < D / 8; s++) {
+            simdgroup_matrix<float, 8, 8> ma, mb;
+            reinterpret_cast<thread float2&>(ma.thread_elements()) = qa[s];
+            float2 kb = float2(
+                static_cast<float>(bt[fn * STRIDE + s * 8 + fm]),
+                static_cast<float>(bt[(fn + 1) * STRIDE + s * 8 + fm]));
+            reinterpret_cast<thread float2&>(mb.thread_elements()) = kb;
+            simdgroup_multiply_accumulate(mc, ma, mb, mc);
+        }
+
+        float2 c = reinterpret_cast<thread float2&>(mc.thread_elements());
+        float2 rv;
+        rv[0] = metal::isnan(c[0]) ? c[0] : (c[0] > 0.0f ? c[0] : 0.0f);
+        rv[1] = metal::isnan(c[1]) ? c[1] : (c[1] > 0.0f ? c[1] : 0.0f);
+
+        float2 acc = rv;
+        #pragma clang loop unroll(full)
+        for (short h = 1; h < H; h++) {
+            #pragma clang fp contract(off)
+            ushort delta = h < 4 ? ushort(2 * h) : ushort(16 + 2 * (h - 4));
+            acc += simd_shuffle_down(rv, delta);
+        }
+
+        if (fm == 0) {
+            #pragma clang fp contract(off)
+            float scale_denom = denom[0];
+            device float* row_out = out + size_t(qi) * N;
+            for (short j = 0; j < 2; j++) {
+                int col = b0 + fn + j;
+                if (col < N) {
+                    row_out[col] = col < complete ? (acc[j] / scale_denom) : -INFINITY;
+                }
+            }
+        }
+    """
+
+/// Expand each query row's selected `top` block indices and partial tail block into token
+/// positions and their causal validity mask.
+private let qsaIndexerSelectSource = """
+        int i = int(thread_position_in_grid.x);
+        int qi = int(thread_position_in_grid.y);
+        int k = params[0];
+        int r = params[1];
+        int offset = params[2];
+        int kv_len = params[3];
+        int S = params[4];
+        int total = (k + 1) * r;
+        if (i >= total) return;
+
+        int pos = offset + qi + 1;
+        int complete = (pos > 0 ? pos : 0) / r;
+        int j = i / r;
+        int m = i - j * r;
+        int blk = j < k ? int(top[qi * k + j]) : complete;
+        bool picked = j < k ? (blk < complete) : true;
+        int tok = blk * r + m;
+        int query_col = kv_len - S + qi;
+        int out_idx = qi * total + i;
+        valid[out_idx] = picked && (tok <= query_col);
+        tokens[out_idx] = metal::min(tok, kv_len - 1);
+    """
+
+/// Whether ``qwen4ExpQSAIndexerScores(queries:pooled:offset:ratio:)`` runs: up to
+/// ``qwen4ExpKernelRows`` queries, 2 to 8 heads, and shapes where mlx's float32 `matmul`
+/// accumulates sequential `8x8` fragments without split-K.
+func qwen4ExpSupportsQSAIndexerScores(
+    queries: MLXArray, pooled: MLXArray, heads: Int, headDim: Int
+) -> Bool {
+    guard queries.ndim == 4, pooled.ndim == 3 else { return false }
+    let tokens = queries.dim(2)
+    let blockCount = pooled.dim(1)
+    return runsDecodeKernels(pooled.dtype) && queries.dtype == pooled.dtype
+        && queries.dim(0) == 1 && queries.dim(1) == heads && queries.dim(3) == headDim
+        && (1 ... qwen4ExpKernelRows).contains(tokens) && pooled.dim(0) == 1
+        && pooled.dim(2) == headDim && (2 ... 8).contains(heads) && headDim % 8 == 0
+        && headDim <= 256 && blockCount >= 2
+        && (headDim < 128 || blockCount > Swift.max(heads * tokens, headDim))
+}
+
+/// The float32 QSA block scores `[1, S, blockCount]` of up to ``qwen4ExpKernelRows`` queries,
+/// without promoting `pooled` to float32.
+func qwen4ExpQSAIndexerScores(
+    queries: MLXArray, pooled: MLXArray, offset: Int, ratio: Int
+) -> MLXArray {
+    let heads = queries.dim(1)
+    let tokens = queries.dim(2)
+    let headDim = queries.dim(3)
+    let blockCount = pooled.dim(1)
+    let groups = (blockCount + 31) / 32
+    return Qwen4ExpKernels.shared.qsaIndexerScores(
+        [
+            queries.reshaped(heads * tokens, headDim), pooled[0],
+            MLXArray([Int32(blockCount), Int32(offset), Int32(ratio), Int32(tokens)]),
+            MLXArray([Float(headDim).squareRoot()]),
+        ],
+        template: [("T", pooled.dtype), ("H", heads), ("D", headDim)],
+        grid: (128 * groups, tokens, 1),
+        threadGroup: (128, 1, 1),
+        outputShapes: [[1, tokens, blockCount]],
+        outputDTypes: [.float32])[0]
+}
+
+/// The token indices `[1, S, (k + 1) * ratio]` and validity mask of each query's `top` blocks
+/// and partial tail block, in one kernel instead of fourteen.
+func qwen4ExpQSAIndexerSelect(
+    top: MLXArray, ratio: Int, offset: Int, kvLength: Int
+) -> (tokens: MLXArray, valid: MLXArray) {
+    let tokens = top.dim(1)
+    let k = top.dim(-1)
+    let total = (k + 1) * ratio
+    let out = Qwen4ExpKernels.shared.qsaIndexerSelect(
+        [
+            top.asType(.uint32).reshaped(tokens * k),
+            MLXArray([
+                Int32(k), Int32(ratio), Int32(offset), Int32(kvLength), Int32(tokens),
+            ]),
+        ],
+        grid: (total, tokens, 1),
+        threadGroup: (Swift.min(256, total), 1, 1),
+        outputShapes: [[1, tokens, total], [1, tokens, total]],
+        outputDTypes: [.int32, .bool])
+    return (out[0], out[1])
 }

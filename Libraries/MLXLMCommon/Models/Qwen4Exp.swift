@@ -687,6 +687,18 @@ private final class Qwen4ExpQSAIndexer: Module {
 
         let queries = rotary(
             qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
+        let k = Swift.min(blockTopK, blockCount)
+        if !training, k > 0, r > 0,
+            qwen4ExpSupportsQSAIndexerScores(
+                queries: queries, pooled: pooled, heads: heads, headDim: headDim)
+        {
+            let scores = qwen4ExpQSAIndexerScores(
+                queries: queries, pooled: pooled, offset: offset, ratio: r)
+            let top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
+            let selected = qwen4ExpQSAIndexerSelect(
+                top: top, ratio: r, offset: offset, kvLength: kvLength)
+            return Qwen4ExpSelection(tokens: selected.tokens, valid: stopGradient(selected.valid))
+        }
 
         // Per block: the sum over heads of relu(q.k), as one matmul.
         let blockKeys = expandedDimensions(pooled.asType(.float32), axis: 1).swappedAxes(-1, -2)
@@ -702,7 +714,6 @@ private final class Qwen4ExpQSAIndexer: Module {
             to: [B, S, blockCount])
         scores = MLX.where(visible, scores, MLXArray(-Float.infinity))
 
-        let k = Swift.min(blockTopK, blockCount)
         let top = stopGradient(argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k])
         let picked = takeAlong(visible, top, axis: -1)
 

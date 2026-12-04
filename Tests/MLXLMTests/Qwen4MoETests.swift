@@ -1233,4 +1233,96 @@ final class Qwen4MoETests: XCTestCase {
         let difference = abs(actual.asType(.float32) - expected).max().item(Float.self)
         XCTAssertLessThan(difference, 2e-2)
     }
+
+    /// The QSA indexer scoring and selection kernels against the float32 matmul, relu, head sum,
+    /// visibility mask and block expansion they replace, for decode and MTP verify steps.
+    func testQSAIndexerKernelsMatchTheOperations() throws {
+        guard Device.defaultDevice().deviceType == .gpu else {
+            throw XCTSkip("The QSA indexer kernels need a Metal GPU")
+        }
+        for dtype in [DType.bfloat16, .float16] {
+            for (heads, rows, dim, blocks, offset, topK, ratio, kvLength, scale) in [
+                (4, 1, 128, 513, 2051, 512, 4, 2052, Float(1.5)),
+                (4, 1, 128, 2048, 8179, 512, 4, 8180, Float(0.05)),
+                (4, 1, 128, 8192, 32767, 512, 4, 32771, Float(12.0)),
+                (4, 5, 128, 515, 2052, 512, 4, 2061, Float(1.5)),
+                (2, 1, 16, 7, 23, 2, 4, 25, Float(1.5)),
+                (2, 3, 16, 7, 22, 2, 4, 29, Float(1.5)),
+                (8, 2, 128, 520, 2075, 512, 4, 2081, Float(0.8)),
+            ] {
+                MLXRandom.seed(UInt64(blocks + heads * 17 + rows))
+                let queries = (MLXRandom.normal([1, heads, rows, dim]) * scale).asType(dtype)
+                let backing = (MLXRandom.normal([1, blocks + 25, dim]) * scale).asType(dtype)
+                let pooled = backing[0..., ..<blocks, 0...]
+                XCTAssertTrue(
+                    qwen4ExpSupportsQSAIndexerScores(
+                        queries: queries, pooled: pooled, heads: heads, headDim: dim))
+
+                let fusedScores = qwen4ExpQSAIndexerScores(
+                    queries: queries, pooled: pooled, offset: offset, ratio: ratio)
+
+                let blockKeys = expandedDimensions(pooled.asType(.float32), axis: 1)
+                    .swappedAxes(-1, -2)
+                var expectedScores = matmul(queries.asType(.float32), blockKeys)
+                expectedScores = maximum(expectedScores, 0).sum(axis: 1) / Float(dim).squareRoot()
+                let queryPositions =
+                    MLXArray(Int32(offset)) + MLXArray.arange(0, rows, dtype: .int32)
+                let completeBlocks = floorDivide(maximum(queryPositions + 1, 0), ratio)
+                let visible = broadcast(
+                    MLXArray.arange(0, blocks, dtype: .int32)
+                        .< expandedDimensions(completeBlocks, axis: 1),
+                    to: [1, rows, blocks])
+                expectedScores = MLX.where(visible, expectedScores, MLXArray(-Float.infinity))
+
+                let label = "\(dtype) \(heads)x\(rows)x\(dim) blocks \(blocks)"
+                XCTAssertTrue(
+                    arrayEqual(fusedScores .== -Float.infinity, .!visible).item(Bool.self),
+                    "\(label) mask")
+                if !MatmulPrecision.isReducedFloat32 {
+                    XCTAssertTrue(
+                        arrayEqual(fusedScores, expectedScores).item(Bool.self), label)
+                } else {
+                    assertClose(
+                        MLX.where(visible, fusedScores, 0),
+                        MLX.where(visible, expectedScores, 0),
+                        rtol: 1e-3, atol: 0, reducedAtol: 2e-3, label)
+                }
+
+                let k = Swift.min(topK, blocks)
+                let fusedTop = argPartition(-fusedScores, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+                let expectedTop =
+                    argPartition(-expectedScores, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+                if !MatmulPrecision.isReducedFloat32 {
+                    XCTAssertTrue(
+                        arrayEqual(fusedTop, expectedTop).item(Bool.self), "\(label) top")
+                }
+
+                let selected = qwen4ExpQSAIndexerSelect(
+                    top: expectedTop, ratio: ratio, offset: offset, kvLength: kvLength)
+
+                let picked = takeAlong(visible, expectedTop, axis: -1)
+                let allBlocks = concatenated(
+                    [
+                        expectedTop.asType(.int32),
+                        broadcast(expandedDimensions(completeBlocks, axis: 1), to: [1, rows, 1]),
+                    ],
+                    axis: -1)
+                let rawTokens =
+                    (expandedDimensions(allBlocks, axis: -1) * Int32(ratio)
+                    + MLXArray.arange(0, ratio, dtype: .int32)).reshaped(1, rows, -1)
+                let queryColumns = expandedDimensions(
+                    MLXArray.arange(kvLength - rows, kvLength, dtype: .int32), axis: 1)
+                let blockPicked = concatenated(
+                    [picked, MLXArray.ones([1, rows, 1], dtype: .bool)], axis: -1)
+                let expectedValid =
+                    repeated(blockPicked, count: ratio, axis: -1) .&& (rawTokens .<= queryColumns)
+                let expectedTokens = minimum(rawTokens, Int32(kvLength - 1))
+
+                XCTAssertTrue(
+                    arrayEqual(selected.tokens, expectedTokens).item(Bool.self), "\(label) tokens")
+                XCTAssertTrue(
+                    arrayEqual(selected.valid, expectedValid).item(Bool.self), "\(label) valid")
+            }
+        }
+    }
 }
